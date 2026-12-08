@@ -1,61 +1,48 @@
-<div align="center">
-  <h1>Crop Doctor</h1>
-  <p><strong>Flask-based crop disease detection platform with model training, admin tools, user upload flow, and AgriBot chatbot screens.</strong></p>
-  <p align="center">
-  <img src="https://img.shields.io/github/repo-size/CoderFatherBB/Crop-Doctor-Final-Year-Project-?style=flat-square&color=007ec6" alt="Repo Size">
-  <img src="https://img.shields.io/github/last-commit/CoderFatherBB/Crop-Doctor-Final-Year-Project-?style=flat-square&color=007ec6" alt="Last Commit">
-</p>
-</div>
+# Crop Doctor
 
-## About
+A final-year computer vision prototype for **sugarcane and grape leaf images**. The Flask app lets you choose a crop, validate and preview an image, and optionally pass it to a local Keras classifier.
 
-Crop Doctor is a final-year project for crop disease detection and farmer assistance. The repository contains the Flask app, templates, static assets, trained Keras models, upload flow, admin model-training screen, and chatbot interface.
+![Crop Doctor running in preview mode with a synthetic grape leaf illustration](docs/preview-demo.png)
 
-## Repository Map
+Actual browser capture using a [synthetic illustration](docs/synthetic-leaf.png). Preview mode does not run a model or report a diagnosis.
 
-- `app.py`: Flask application entry point.
-- `templates/`: login, upload, dashboard, chatbot, train-model, admin dashboard, and error pages.
-- `static/`: CSS, images, and upload assets.
-- `models/`: trained model files and chatbot resources.
-- `App_Images/`: screenshots used in this README.
-- `requirements.txt`: Python dependencies.
+## Run the preview
 
-## Screenshots
-
-1. **Login Dashboard**
-   ![Login dashboard](App_Images/image.png)
-
-2. **User Dashboard** - upload crop image and access chatbot.
-   ![User dashboard](App_Images/image-1.png)
-
-3. **Admin Dashboard** - train a new model.
-   ![Admin dashboard](App_Images/image-2.png)
-
-4. **Train Model** - crop/class selection and image upload.
-   ![Train model step 1](App_Images/image-3.png) ![Train model step 2](App_Images/image-4.png)
-
-5. **Disease Detection Results** - detected disease and confidence.
-   ![Detection result 1](App_Images/image-5.png) ![Detection result 2](App_Images/image-6.png)
-
-6. **Chatbot** - AgriBot interaction.
-   ![Chatbot](App_Images/image-7.png)
-
-
-## Getting Started
-
-Clone the repository:
+The lightweight preview was tested on macOS with Python 3.13. It does not require TensorFlow or a model download.
 
 ```bash
 git clone https://github.com/CoderFatherBB/Crop-Doctor-Final-Year-Project-.git
 cd Crop-Doctor-Final-Year-Project-
+python3.13 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python app.py
 ```
 
-Open the folder or notebook you want to explore. Most directories are self-contained, so start from the local `README.md`, source file, notebook, or project folder for that topic.
+Open **http://127.0.0.1:5000**, choose **Grapes**, upload `docs/synthetic-leaf.png`, and select **Preview image**. If port 5000 is in use, start with `PORT=5183 python app.py` instead and open **http://127.0.0.1:5183**.
 
+Run the tests with `python -m unittest -v`. They exercise image validation and preview, admin access, dataset collection, and the inference route with a mocked classifier.
 
-## Author
+## Optional local inference
 
-**Bhavin Baldota**
+The inference path expects trusted `models/sugarcane.keras` and `models/grapes_model.keras` artifacts. With a TensorFlow-supported Python environment and the model files present:
 
-- LinkedIn: [Bhavin Baldota](https://www.linkedin.com/in/bhavin-baldota-103553234/)
-- GitHub: [@CoderFatherBB](https://github.com/CoderFatherBB)
+```bash
+python -m pip install -r requirements-inference.txt
+CROP_DOCTOR_ENABLE_INFERENCE=1 python app.py
+```
+
+Inference is opt-in and loads only the chosen model. It resizes the validated RGB image to the model’s declared input size, normalizes pixels, and maps class scores to crop-specific labels. Scores below 50% are shown as uncertain. The current smoke-test run did not validate the legacy weights, model outputs, label order, diagnostic accuracy, or that threshold. Do not use predictions to make treatment decisions.
+
+## Scope and limits
+
+- **Preview:** The app re-encodes uploaded JPEG, PNG, or WebP images for display and does not retain an application-level copy.
+- **Dataset collection:** Optionally set `CROP_DOCTOR_ADMIN_PASSWORD` to a strong local password before launch and open `/admin_dashboard`. The form saves validated and re-encoded batches to the ignored `instance/datasets/` directory. It does not train models. Use only photos you have permission to store.
+- **AgriBot:** The repository includes a tokenizer and configuration, but no model weights. The chatbot is not runnable from the public checkout.
+- **Deployment:** This is a localhost research prototype, not a hosted upload service or a substitute for an agronomist’s assessment.
+
+## Team
+
+[Bhavin Baldota](https://www.linkedin.com/in/bhavin-baldota-103553234/), Bramha Nimbalkar, Nishant Musmade, and Vidita Dhavane.
+
+[MIT License](LICENSE)

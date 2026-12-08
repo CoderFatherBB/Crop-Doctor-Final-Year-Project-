@@ -1,274 +1,208 @@
-from flask import Flask, render_template, request, redirect, url_for, flash, session, jsonify
+"""Crop Doctor's local Flask prototype."""
+
+import base64
+import binascii
+from functools import lru_cache
+from hmac import compare_digest
+from io import BytesIO
 import os
-from keras.models import load_model
-from PIL import Image
-import numpy as np
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from pathlib import Path
+import re
+from secrets import token_urlsafe
+from tempfile import TemporaryDirectory
+from uuid import uuid4
 
-app = Flask(__name__)
-app.secret_key = "AzxSAzXsAaZxS"
-UPLOAD_FOLDER = "static/uploads"
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)
-app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
+from flask import Flask, abort, jsonify, redirect, render_template, request, session, url_for
+from PIL import Image, ImageOps, UnidentifiedImageError
 
-# Load your saved model and tokenizer
-model_name_or_path = "models/chatbot"
-tokenizer = AutoTokenizer.from_pretrained(model_name_or_path)
-model = AutoModelForCausalLM.from_pretrained(model_name_or_path)
 
-# Load your models
-sugarcane_model = load_model('models/sugarcane.keras')
-grapes_model = load_model('models/grapes_model.keras')
+ROOT = Path(__file__).resolve().parent
+CROPS = {
+    "sugarcane": ("sugarcane.keras", (
+        "Banded Chlorosis", "Brown Rust", "Brown Spot", "Dried Leaves",
+        "Grassy Shoot", "Healthy", "Pokkah Boeng", "Sett Rot", "Smut",
+        "Viral Disease", "Yellow Leaf",
+    )),
+    "grapes": ("grapes_model.keras", ("Black Rot", "ESCA", "Healthy", "Leaf Blight")),
+}
+MAX_PIXELS = 12_000_000
 
-def model_prediction(image_path):
+app = Flask(__name__, static_folder=None)
+app.config.update(
+    SECRET_KEY=os.environ.get("CROP_DOCTOR_SECRET_KEY") or token_urlsafe(32),
+    MAX_CONTENT_LENGTH=16 * 1024 * 1024,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_HTTPONLY=True,
+    MODEL_DIR=ROOT / "models",
+    DATA_DIR=ROOT / "instance" / "datasets",
+    ENABLE_INFERENCE=os.environ.get("CROP_DOCTOR_ENABLE_INFERENCE") == "1",
+    ADMIN_PASSWORD=os.environ.get("CROP_DOCTOR_ADMIN_PASSWORD"),
+)
+
+
+@app.get("/assets/site.css")
+def stylesheet():
+    from flask import send_from_directory
+
+    return send_from_directory(ROOT / "static" / "css", "styles.css")
+
+
+@app.before_request
+def require_same_origin_post():
+    # Browser form submissions must carry the token from the current session.
+    if request.method == "POST":
+        expected = session.get("csrf", "")
+        supplied = request.form.get("csrf", "") if not request.is_json else request.headers.get("X-CSRF-Token", "")
+        if not expected or not compare_digest(expected.encode(), supplied.encode()):
+            abort(400)
+
+
+@app.context_processor
+def csrf_context():
+    if "csrf" not in session:
+        session["csrf"] = token_urlsafe(32)
+    return {"csrf": session["csrf"]}
+
+
+def open_photo(upload):
     try:
-        # Load and preprocess the image
-        image = Image.open(image_path).convert('RGB')
-        image = image.resize((244, 244))
-        image = np.array(image) / 255.0
-        image = np.expand_dims(image, axis=0)
-
-        # Debug session contents
-        app.logger.info(f"Session contents during prediction: {session}")
-
-        # Ensure a crop is selected
-        selected_crop = session.get('selected_crop')
-        if not selected_crop:
-            return "Error", "No crop selected", 0
-
-        # Predict with the corresponding model
-        if selected_crop == 'sugarcane':
-            predictions = sugarcane_model.predict(image)
-            disease_labels = {
-                0: "Banded Chlorosis", 1: "Brown Rust", 2: "Brown Spot", 
-                3: "Dried Leaves", 4: "Grassy Shoot", 5: "Healthy", 
-                6: "Pokkah Boeng", 7: "Sett Rot", 8: "Smut", 
-                9: "Viral Disease", 10: "Yellow Leaf"
-            }
-        elif selected_crop == 'grapes':
-            predictions = grapes_model.predict(image)
-            disease_labels = {
-                0: "Black Rot", 1: "ESCA", 2: "Healthy", 
-                3: "Leaf Blight"
-            }
-        else:
-            return "Error", "Invalid crop selection", 0
-
-        # Determine disease and confidence
-        disease_idx = np.argmax(predictions)
-        confidence = np.max(predictions)
-
-        # Add confidence threshold
-        if confidence < 0.5:
-            return selected_crop.capitalize(), "Uncertain prediction", confidence
-
-        disease = disease_labels.get(disease_idx, "Unknown Disease")
-        return selected_crop.capitalize(), disease, confidence
-    except Exception as e:
-        return f"Error {e}", f"Error {e}", 0
+        with Image.open(upload.stream) as image:
+            if image.format not in {"JPEG", "PNG", "WEBP"}:
+                raise ValueError("Choose a JPEG, PNG, or WebP image.")
+            if image.width * image.height > MAX_PIXELS:
+                raise ValueError("Image dimensions are too large. Try a smaller image.")
+            return ImageOps.exif_transpose(image).convert("RGB")
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError, binascii.Error) as exc:
+        raise ValueError("Could not read the image. Try a valid JPEG, PNG, or WebP file.") from exc
 
 
-# @app.route('/set_crop', methods=['POST'])
-# def set_crop():
-#     selected_crop = request.form.get('crop')  # Get the selected crop from the form
-#     app.logger.info(f"Received crop selection: {selected_crop}")
-
-#     if not selected_crop:
-#         if session.get('role') == 'admin': # Assuming session tracks user role
-#             flash("Please select a crop before proceeding.")
-#             return redirect(url_for('admin_dashboard'))
-#         else:
-#             flash("Please select a crop before proceeding.")
-#             return redirect(url_for('user_dashboard'))
-
-#     # Save crop to session
-#     session['selected_crop'] = selected_crop
-#     app.logger.info(f"Crop saved in session: {session['selected_crop']}")
-
-#     flash(f"You selected {selected_crop.capitalize()}. You can now upload an image.")
-#     return redirect(url_for('upload_file'))
-
-@app.route('/set_crop', methods=['POST'])
-def set_crop():
-    data = request.get_json()
-    selected_crop = data.get('crop')
-    if not selected_crop:
-        return jsonify({"success": False, "message": "No crop selected."}), 400
-    
-    session['selected_crop'] = selected_crop
-    return jsonify({"success": True, "message": f"Crop '{selected_crop}' selected."})
+def image_preview(image):
+    preview = image.copy()
+    preview.thumbnail((640, 640))
+    buffer = BytesIO()
+    preview.save(buffer, "JPEG", quality=85)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
-@app.route("/", methods=["GET", "POST"])
-def login():
-    if request.method == "POST":
-        username = request.form["username"]
-        password = request.form["password"]
+@lru_cache(maxsize=2)
+def load_classifier(crop, model_dir):
+    from keras.models import load_model
 
-        if username == "user" and password == "user":
-            session["role"] = "user"
-            return redirect(url_for("user_dashboard"))
-        elif username == "admin" and password == "admin":
-            session["role"] = "admin"
-            return redirect(url_for("admin_dashboard"))
-        else:
-            flash("Invalid username or password. Please try again.", "error")
-            return redirect(url_for("login"))
-
-    return render_template("login.html")
+    return load_model(model_dir / CROPS[crop][0], safe_mode=True, compile=False)
 
 
+def predict(image, crop):
+    import numpy as np
 
-@app.route("/user_dashboard", methods=["GET", "POST"])
+    model = load_classifier(crop, Path(app.config["MODEL_DIR"]))
+    _, height, width, channels = model.input_shape
+    if not height or not width or channels != 3:
+        raise ValueError("Unexpected model input shape")
+    inputs = np.asarray(image.resize((width, height)), dtype="float32") / 255.0
+    predictions = np.asarray(model.predict(inputs[None, ...], verbose=0))[0]
+    labels = CROPS[crop][1]
+    if predictions.shape != (len(labels),) or not np.isfinite(predictions).all():
+        raise ValueError("Unexpected model output shape")
+    if (predictions < 0).any() or not np.isclose(predictions.sum(), 1.0, atol=0.01):
+        raise ValueError("Classifier did not return normalized scores")
+    index = int(predictions.argmax())
+    score = float(predictions[index])
+    return ("Uncertain prediction" if score < .5 else labels[index]), score
+
+
+@app.get("/")
+@app.get("/user_dashboard")
 def user_dashboard():
-    app.logger.info(f"Session contents at dashboard: {session}")
-    if session.get("role") != "user":
-        return redirect(url_for("login"))
+    return render_template("user_dashboard.html", enabled=app.config["ENABLE_INFERENCE"], crops=CROPS)
 
-    if request.method == "POST":
-        return redirect(url_for("upload_file"))
 
-    return render_template("user_dashboard.html")
+@app.post("/upload")
+def upload_file():
+    crop = request.form.get("crop")
+    upload = request.files.get("file")
+    context = {"enabled": app.config["ENABLE_INFERENCE"], "crops": CROPS, "crop": crop}
+    if crop not in CROPS or not upload or not upload.filename:
+        return render_template("user_dashboard.html", **context, error="Select a crop and an image."), 400
+    try:
+        image = open_photo(upload)
+    except ValueError as exc:
+        return render_template("user_dashboard.html", **context, error=str(exc)), 400
+
+    preview = image_preview(image)
+    if not app.config["ENABLE_INFERENCE"]:
+        return render_template("user_dashboard.html", **context, preview=preview)
+    try:
+        label, score = predict(image, crop)
+    except Exception:
+        app.logger.exception("Crop model could not run")
+        return render_template(
+            "user_dashboard.html", **context, preview=preview,
+            error="Could not run this model. Check the local model setup.",
+        ), 503
+    return render_template("user_dashboard.html", **context, preview=preview, label=label, score=score)
+
+
+@app.get("/chatbot")
+def chatbot_page():
+    return render_template("chatbot.html")
+
+
+@app.post("/chat")
+def chat():
+    return jsonify(error="AgriBot is unavailable: the public repository has tokenizer files but no model weights."), 503
 
 
 @app.route("/admin_dashboard", methods=["GET", "POST"])
 def admin_dashboard():
-    if session.get("role") != "admin":
-        return redirect(url_for("login"))
-
+    password = app.config["ADMIN_PASSWORD"]
+    if not password:
+        abort(404)
     if request.method == "POST":
-        action = request.form.get("action")
-        if action == "upload":
-            return redirect(url_for("upload_image"))
-        elif action == "train":
-            return redirect(url_for("train_model"))
-
+        supplied = request.form.get("password", "").encode()
+        if not compare_digest(supplied, password.encode()):
+            return render_template("admin_dashboard.html", error="Incorrect local admin password."), 403
+        session.clear()
+        session["admin"] = True
+        return redirect(url_for("train_model"))
     return render_template("admin_dashboard.html")
 
 
-@app.route('/upload', methods=['POST'])
-def upload_file():
-    app.logger.info(f"Crop selected for upload: {session.get('selected_crop')}")
-    if 'file' not in request.files:
-        return render_template('upload.html', image_path=None, class_name=None, disease=None)
-
-    file = request.files['file']
-    if file.filename == '':
-        return render_template('upload.html', image_path=None, class_name=None, disease=None)
-
-    try:
-        # Save the captured photo
-        file_path = os.path.join(app.config['UPLOAD_FOLDER'], file.filename)
-        file.save(file_path)
-
-        plant, disease, confidence = model_prediction(file_path)
-
-        if session.get('role') == 'admin':  # Assuming session tracks user role
-            if 'selected_crop' not in session:
-                flash("Please select a crop before uploading an image.")
-                app.logger.info("No crop selected in session; redirecting to dashboard.")
-            redirect_url = url_for('admin_dashboard')
-        else:
-            if 'selected_crop' not in session:
-                flash("Please select a crop before uploading an image.")
-                app.logger.info("No crop selected in session; redirecting to dashboard.")
-            redirect_url = url_for('user_dashboard')
-
-        return render_template('upload.html', image_path=file.filename, class_name=plant, disease=f"{disease} ({confidence*100:.2f}%)", redirect_url=redirect_url)
-    except Exception as e:
-        return render_template('upload.html', image_path=None, class_name=None, disease=None, error=str(e))
-
-
-# @app.route("/train_model", methods=["GET", "POST"])
-# def train_model():
-#     if session.get("role") != "admin":
-#         return redirect(url_for("login"))
-
-#     if request.method == "POST":
-#         crop_name = request.form["crop_name"]
-#         num_classes = int(request.form["num_classes"])
-#         # Add code to handle image uploads and training
-#         flash("Training started. This will take some time.")
-#         return redirect(url_for("admin_dashboard"))
-
-#     return render_template("train_model.html")
-
-@app.route('/chatbot')
-def chatbot_page():
-    if session.get('role') == 'admin':  # Assuming session tracks user role
-        redirect_url = url_for('admin_dashboard')
-    else:
-        redirect_url = url_for('user_dashboard')
-    return render_template('chatbot.html', redirect_url=redirect_url)  # Renders chatbot.html from the templates folder
-
-@app.route('/chat', methods=['POST'])
-def chat():
-    try:
-        user_input = request.json.get('message')
-        if not user_input:
-            return {"error": "No message provided"}, 400
-
-        # Tokenize the user input
-        inputs = tokenizer(user_input, return_tensors="pt")
-
-        # Generate a response
-        # outputs = model.generate(inputs.input_ids, max_length=50, num_return_sequences=1, temperature=0.7)
-
-        outputs = model.generate(
-            inputs["input_ids"],
-            attention_mask=inputs["attention_mask"], 
-            max_length=100,  
-            num_beams=5,     
-            temperature=0.3, 
-            no_repeat_ngram_size=2, 
-            early_stopping=True, 
-        )
-        # Decode the generated text
-        response = tokenizer.decode(outputs[0], skip_special_tokens=True)
-
-        # Ensure only the response is returned
-        return {"response": response.split(":")[-1].strip()}, 200
-
-    except Exception as e:
-        return {"error": str(e)}, 500
-
-@app.route('/train_model', methods=['GET', 'POST'])
+@app.route("/train_model", methods=["GET", "POST"])
 def train_model():
-    if request.method == 'GET':
-        return render_template('train_model.html')
+    if not app.config["ADMIN_PASSWORD"] or not session.get("admin"):
+        abort(403)
+    if request.method == "GET":
+        return render_template("train_model.html")
+    crop = request.form.get("crop_name", "").strip()
+    label = request.form.get("class_name", "").strip()
+    photos = [file for file in request.files.getlist("photos") if file.filename]
+    if not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", value) for value in (crop, label)):
+        return render_template("train_model.html", error="Use letters, numbers, underscores or hyphens in the names."), 400
+    if not 5 <= len(photos) <= 10:
+        return render_template("train_model.html", error="Choose 5 to 10 images for one label."), 400
 
-    if request.method == 'POST':
-        crop_name = request.form.get('crop_name')
-        num_classes = int(request.form.get('num_classes'))
-        class_names = []
+    data_dir = Path(app.config["DATA_DIR"])
+    data_dir.mkdir(parents=True, exist_ok=True)
+    batch_name = uuid4().hex
+    try:
+        with TemporaryDirectory(dir=data_dir) as temp:
+            staged = Path(temp) / "batch"
+            output = staged / crop / label
+            output.mkdir(parents=True)
+            for index, photo in enumerate(photos, start=1):
+                image = open_photo(photo)
+                image.save(output / f"{index:02d}.jpg", "JPEG", quality=90)
+            staged.rename(data_dir / batch_name)
+    except ValueError as exc:
+        return render_template("train_model.html", error=str(exc)), 400
+    return render_template("train_model.html", success=f"Saved {len(photos)} images locally. No model was trained.")
 
-        # Validate and save files
-        crop_folder = os.path.join(UPLOAD_FOLDER, crop_name)
-        os.makedirs(crop_folder, exist_ok=True)
 
-        for i in range(1, num_classes + 1):
-            class_name = request.form.get(f'class_name_{i}')
-            class_folder = os.path.join(crop_folder, class_name)
-            os.makedirs(class_folder, exist_ok=True)
-
-            files = request.files.getlist(f'class_images_{i}')
-            if len(files) < 5:
-                flash(f"Please upload at least 5 images for class {class_name}.")
-                return redirect(url_for('train_model'))
-
-            for file in files:
-                if file:
-                    file.save(os.path.join(class_folder, file.filename))
-
-            class_names.append(class_name)
-
-        flash(f"Model data for {crop_name} successfully uploaded and organized!")
-        return redirect(url_for('train_model'))
-
-@app.errorhandler(404)
-def page_not_found(e):
-    return render_template("error.html", error_message="Page not found."), 404
+@app.errorhandler(413)
+def too_large(_error):
+    return render_template("user_dashboard.html", enabled=app.config["ENABLE_INFERENCE"],
+                           crops=CROPS, error="Request exceeded the 16 MiB limit."), 413
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="127.0.0.1", port=int(os.environ.get("PORT", "5000")), debug=False)
